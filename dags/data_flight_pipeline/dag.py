@@ -1,5 +1,6 @@
-from datetime import timedelta, datetime
-import json
+from __future__ import annotations
+
+from datetime import datetime, timedelta
 import logging
 import os
 from typing import Any
@@ -11,60 +12,48 @@ from airflow.operators.empty import EmptyOperator
 from airflow.providers.amazon.aws.operators.s3 import S3CreateBucketOperator
 from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor
 
-import sys
-from pathlib import Path as _Path
-_DAG_DIR = str(_Path(__file__).resolve().parent)
-if _DAG_DIR not in sys.path:
-    sys.path.insert(0, _DAG_DIR)
-
-from utils import upload_to_s3, format_dbt_vars
+from data_flight_pipeline.utils import format_dbt_vars, upload_to_s3
 
 logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------------------------
-# - VARS (using Airflow Variables with fallbacks to env vars)
+# - VARS (avoiding top-level Variable.get DB queries during DAG parsing)
 # -----------------------------------------------------------------------------
 DAG_NAME = "flights_data_pipeline"
-OWNER = Variable.get("dag_owner", default_var="lavelazquezd@proton.me")
+OWNER = os.environ.get("DAG_OWNER", "lavelazquezd@proton.me")
 EXECUTION_DATE = "{{ ds }}"
 
-# -----------------------------------------------------------------------------
-# - S3 (MINIO) - credentials from environment, config from Variables
-# -----------------------------------------------------------------------------
-MINIO_ACCESS_KEY = os.environ.get("MINIO_ACCESS_KEY")
-MINIO_SECRET_KEY = os.environ.get("MINIO_SECRET_KEY")
-MINIO_ENDPOINT = os.environ.get("MINIO_ENDPOINT")
+# S3 / MinIO configuration (Jinja-templated where supported, env for conn_id)
+S3_BUCKET = "{{ var.value.get('s3_bucket', 'flights-data-lake') }}"
+LOCAL_RAW_PATH = "{{ var.value.get('local_raw_path', '/opt/airflow/data/raw') }}"
+AWS_CONN_ID = os.environ.get("AWS_CONN_ID", "aws_default")
 
-# Configuration that can be changed without redeploying
-S3_BUCKET = Variable.get("s3_bucket", default_var="flights-data-lake")
-LOCAL_RAW_PATH = Variable.get("local_raw_path", default_var="/opt/airflow/data/raw")
-LOCAL_BRONZE_PATH = Variable.get("local_bronze_path", default_var="/opt/airflow/data/bronze")
-MAX_PAGES = int(Variable.get("max_pages", default_var="1"))
-AWS_CONN_ID = Variable.get("aws_conn_id", default_var="aws_default")
-
-# -----------------------------------------------------------------------------
-# - Spark Configuration
-# -----------------------------------------------------------------------------
-SPARK_MASTER_URL = os.environ.get("SPARK_MASTER_URL")
-SPARK_EXECUTOR_CORES = int(Variable.get("spark_executor_cores", default_var="2"))
-SPARK_EXECUTOR_MEMORY = Variable.get("spark_executor_memory", default_var="2g")
+# Spark configuration (Jinja-templated; local mode uses driver memory)
+SPARK_DRIVER_MEMORY = "{{ var.value.get('spark_executor_memory', '2g') }}"
 
 
 def get_etl_vars(etl_name: str, execution_date: str) -> str:
-    """Generate ETL configuration as JSON string."""
+    """Generate Jinja-templated ETL configuration as a JSON string."""
     if etl_name == "aviationstack":
-        return json.dumps({
-            "raw_dir": f"s3a://{S3_BUCKET}/raw/insert_date={execution_date}",
-            "bronze_dir": f"s3a://{S3_BUCKET}/bronze/insert_date={execution_date}",
-            "max_pages": MAX_PAGES,
-        })
-    elif etl_name == "openflights":
-        return json.dumps({
-            "raw_dir": f"s3a://{S3_BUCKET}/raw/openflights",
-            "bronze_dir": f"s3a://{S3_BUCKET}/bronze/openflights",
-        })
-    else:
-        return "{}"
+        return (
+            '{"raw_dir": "s3a://'
+            + S3_BUCKET
+            + f'/raw/insert_date={execution_date}", '
+            + '"bronze_dir": "s3a://'
+            + S3_BUCKET
+            + f'/bronze/insert_date={execution_date}", '
+            + '"max_pages": {{ var.value.get("max_pages", 1) | int }}}'
+        )
+    if etl_name == "openflights":
+        return (
+            '{"raw_dir": "s3a://'
+            + S3_BUCKET
+            + '/raw/openflights", '
+            + '"bronze_dir": "s3a://'
+            + S3_BUCKET
+            + '/bronze/openflights"}'
+        )
+    return "{}"
 
 
 # -----------------------------------------------------------------------------
@@ -74,24 +63,15 @@ def on_failure_callback(context: dict[str, Any]) -> None:
     """Callback function for task failures."""
     task_instance = context.get("task_instance")
     exception = context.get("exception")
-    dag_id = context.get("dag").dag_id
+    dag_obj = context.get("dag")
+    dag_id = dag_obj.dag_id if dag_obj else "unknown"
     task_id = task_instance.task_id if task_instance else "unknown"
-    execution_date = context.get("execution_date")
+    logical_date = context.get("logical_date")
 
     logger.error(
         f"Task failed: dag_id={dag_id}, task_id={task_id}, "
-        f"execution_date={execution_date}, exception={exception}"
+        f"logical_date={logical_date}, exception={exception}"
     )
-    # TODO: Add alerting integration (Slack, email, PagerDuty, etc.)
-
-
-def on_success_callback(context: dict[str, Any]) -> None:
-    """Callback function for task success."""
-    task_instance = context.get("task_instance")
-    dag_id = context.get("dag").dag_id
-    task_id = task_instance.task_id if task_instance else "unknown"
-
-    logger.info(f"Task succeeded: dag_id={dag_id}, task_id={task_id}")
 
 
 # -----------------------------------------------------------------------------
@@ -101,6 +81,7 @@ DEFAULT_ARGS = {
     "owner": OWNER,
     "retries": 3,
     "retry_delay": timedelta(minutes=5),
+    "execution_timeout": timedelta(minutes=30),
     "email_on_failure": False,
     "email_on_retry": False,
     "on_failure_callback": on_failure_callback,
@@ -110,8 +91,9 @@ DEFAULT_ARGS = {
 @dag(
     DAG_NAME,
     start_date=datetime(2025, 12, 21),
-    catchup=True,
-    schedule_interval="0 0 * * *",
+    catchup=False,
+    max_active_runs=1,
+    schedule="0 0 * * *",
     default_args=DEFAULT_ARGS,
     tags=["spark", "minio", "aviationstack", "etl"],
 )
@@ -133,12 +115,16 @@ def dag_() -> None:
             from include.api.extract_api import extract_flights
 
             execution_date = context["ds"]
+            local_raw_path = Variable.get(
+                "local_raw_path", default_var="/opt/airflow/data/raw"
+            )
+            max_pages = int(Variable.get("max_pages", default_var="1"))
             logger.info(f"Extracting flights for date: {execution_date}")
 
             try:
                 files = extract_flights(
-                    raw_dir=LOCAL_RAW_PATH,
-                    max_pages=MAX_PAGES,
+                    raw_dir=local_raw_path,
+                    max_pages=max_pages,
                     execution_date=execution_date,
                 )
                 logger.info(f"Extracted {len(files)} flight files")
@@ -152,7 +138,10 @@ def dag_() -> None:
             """Extract OpenFlights reference data."""
             from include.openflights.extract_openflights import extract_openflights
 
-            output_dir = f"{LOCAL_RAW_PATH}/openflights/"
+            local_raw_path = Variable.get(
+                "local_raw_path", default_var="/opt/airflow/data/raw"
+            )
+            output_dir = f"{local_raw_path}/openflights/"
             logger.info(f"Extracting OpenFlights data to: {output_dir}")
 
             try:
@@ -165,11 +154,21 @@ def dag_() -> None:
 
         extract_api_task() >> extract_openflights_task()
 
-    upload_raw_to_minio = upload_to_s3(
-        task_id="upload_raw_to_minio",
+    # Upload only the current execution_date partition and openflights reference data
+    upload_raw_flights = upload_to_s3(
+        task_id="upload_raw_flights_to_minio",
         bucket=S3_BUCKET,
-        local_path=LOCAL_RAW_PATH,
-        remote_prefix="raw",
+        local_path=f"{LOCAL_RAW_PATH}/insert_date={EXECUTION_DATE}",
+        remote_prefix=f"raw/insert_date={EXECUTION_DATE}",
+        aws_conn_id=AWS_CONN_ID,
+    )
+
+    upload_raw_openflights = upload_to_s3(
+        task_id="upload_raw_openflights_to_minio",
+        bucket=S3_BUCKET,
+        local_path=f"{LOCAL_RAW_PATH}/openflights",
+        remote_prefix="raw/openflights",
+        aws_conn_id=AWS_CONN_ID,
     )
 
     # Sensor to verify raw data was uploaded before ETL
@@ -181,7 +180,7 @@ def dag_() -> None:
         aws_conn_id=AWS_CONN_ID,
         poke_interval=30,
         timeout=300,
-        mode="poke",
+        mode="reschedule",
     )
 
     verify_raw_openflights = S3KeySensor(
@@ -192,7 +191,7 @@ def dag_() -> None:
         aws_conn_id=AWS_CONN_ID,
         poke_interval=30,
         timeout=300,
-        mode="poke",
+        mode="reschedule",
     )
 
     def run_etl(
@@ -203,20 +202,21 @@ def dag_() -> None:
         """Create a BashOperator to run a Spark ETL job."""
         return BashOperator(
             task_id=f"etl_{etl_name}",
-            bash_command=f"""
-                /opt/airflow/.venv/bin/spark-submit \
-                --master local[4] \
-                --total-executor-cores {SPARK_EXECUTOR_CORES} \
-                --executor-memory {SPARK_EXECUTOR_MEMORY} \
-                --conf spark.hadoop.fs.s3a.endpoint={MINIO_ENDPOINT} \
-                --conf spark.hadoop.fs.s3a.access.key={MINIO_ACCESS_KEY} \
-                --conf spark.hadoop.fs.s3a.secret.key={MINIO_SECRET_KEY} \
-                --conf spark.hadoop.fs.s3a.path.style.access=true \
-                --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem \
-                --jars /opt/airflow/jars/hadoop-aws-3.3.4.jar,/opt/airflow/jars/aws-java-sdk-bundle-1.12.262.jar \
-                --name {etl_name}-etl \
-                /opt/airflow/spark_jobs/main_cli.py {etl_name} '{etl_vars}'
-            """,
+            execution_timeout=timedelta(minutes=45),
+            bash_command=f"""\
+set -euo pipefail
+/opt/airflow/.venv/bin/spark-submit \\
+  --master local[4] \\
+  --driver-memory {SPARK_DRIVER_MEMORY} \\
+  --conf "spark.hadoop.fs.s3a.endpoint=${{MINIO_ENDPOINT}}" \\
+  --conf "spark.hadoop.fs.s3a.access.key=${{MINIO_ACCESS_KEY}}" \\
+  --conf "spark.hadoop.fs.s3a.secret.key=${{MINIO_SECRET_KEY}}" \\
+  --conf spark.hadoop.fs.s3a.path.style.access=true \\
+  --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem \\
+  --jars /opt/airflow/jars/hadoop-aws-3.3.4.jar,/opt/airflow/jars/aws-java-sdk-bundle-1.12.262.jar \\
+  --name {etl_name}-etl \\
+  /opt/airflow/spark_jobs/main_cli.py {etl_name} '{etl_vars}'
+""",
         )
 
     @task_group
@@ -238,7 +238,7 @@ def dag_() -> None:
         aws_conn_id=AWS_CONN_ID,
         poke_interval=30,
         timeout=600,
-        mode="poke",
+        mode="reschedule",
     )
 
     dbt_vars = format_dbt_vars(
@@ -251,57 +251,60 @@ def dag_() -> None:
     # Stop Metabase before dbt to release DuckDB lock (analytics.duckdb)
     stop_metabase = BashOperator(
         task_id="stop_metabase",
-        bash_command="curl -sSf --unix-socket /var/run/docker.sock -X POST "
+        execution_timeout=timedelta(minutes=5),
+        bash_command="curl -sSf --max-time 60 --unix-socket /var/run/docker.sock -X POST "
         '"http://localhost/v1.44/containers/metabase/stop?t=30" && sleep 5',
     )
 
     dbt_transform = BashOperator(
         task_id="dbt_transform",
-        bash_command=f"cd /opt/airflow/dbt_transform && \
-            dbt deps && dbt run --vars {dbt_vars}",
+        bash_command=f"""\
+set -euo pipefail
+export PATH="/opt/airflow/.venv/bin:$PATH"
+cd /opt/airflow/dbt_transform
+dbt deps
+dbt run --vars {dbt_vars}
+""",
     )
 
-    # Start Metabase after dbt (runs even if dbt fails)
+    dbt_test = BashOperator(
+        task_id="dbt_test",
+        bash_command=f"""\
+set -euo pipefail
+export PATH="/opt/airflow/.venv/bin:$PATH"
+cd /opt/airflow/dbt_transform
+dbt test --vars {dbt_vars}
+""",
+    )
+
+    # Start Metabase after dbt run + test (runs even if dbt fails,
+    # without unblocking downstream tasks on failure)
     start_metabase = BashOperator(
         task_id="start_metabase",
-        bash_command="curl -sSf --unix-socket /var/run/docker.sock -X POST "
-        '"http://localhost/v1.44/containers/metabase/start" || true',
+        execution_timeout=timedelta(minutes=5),
+        bash_command="curl -sSf --max-time 60 --unix-socket /var/run/docker.sock -X POST "
+        '"http://localhost/v1.44/containers/metabase/start"',
         trigger_rule="all_done",
     )
-
-    @task(task_id="validate_dbt_output")
-    def validate_dbt_output(**context: Any) -> dict[str, Any]:
-        """Validate dbt transformation output."""
-        import duckdb
-
-        execution_date = context["ds"]
-        logger.info(f"Validating dbt output for {execution_date}")
-
-        # Connect to DuckDB and run basic validation
-        # This is a placeholder - actual validation logic depends on the setup
-        validation_results = {
-            "execution_date": execution_date,
-            "status": "success",
-            "checks_passed": True,
-        }
-
-        logger.info(f"Validation results: {validation_results}")
-        return validation_results
 
     (
         start
         >> create_bucket
         >> extract_raw()
-        >> upload_raw_to_minio
-        >> [verify_raw_flights, verify_raw_openflights]
+        >> [upload_raw_flights, upload_raw_openflights]
+    )
+    upload_raw_flights >> verify_raw_flights
+    upload_raw_openflights >> verify_raw_openflights
+    (
+        [verify_raw_flights, verify_raw_openflights]
         >> etl_bronze()
         >> verify_bronze_data
         >> stop_metabase
         >> dbt_transform
-        >> start_metabase
-        >> validate_dbt_output()
+        >> dbt_test
         >> end
     )
+    dbt_test >> start_metabase
 
 
 dag_()

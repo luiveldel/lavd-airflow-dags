@@ -38,6 +38,22 @@ En el scheduler / workers de Airflow:
 
 El usuario `dwh_user` necesita `USAGE`/`CREATE` y ownership (o grants de escritura) en `raw`, `staging`, `intermediate` y `marts` (ver `docker/grant-dwh-write.sql` en el repo agro).
 
+## Variables y conexiones (DAG de vuelos)
+
+En el scheduler / workers de Airflow:
+
+| Tipo | Nombre | Por defecto | Uso |
+|------|--------|-------------|-----|
+| Env var | `MINIO_ENDPOINT` | *(requerida)* | Endpoint S3A para Spark |
+| Env var | `MINIO_ACCESS_KEY` | *(requerida)* | Access key MinIO (Spark) |
+| Env var | `MINIO_SECRET_KEY` | *(requerida)* | Secret key MinIO (Spark) |
+| Env var | `AWS_CONN_ID` | `aws_default` | Connection Airflow para operadores/sensores S3 |
+| Env var | `DAG_OWNER` | `lavelazquezd@proton.me` | Owner del DAG |
+| Airflow Var | `s3_bucket` | `flights-data-lake` | Bucket MinIO |
+| Airflow Var | `local_raw_path` | `/opt/airflow/data/raw` | Ruta local raw |
+| Airflow Var | `max_pages` | `1` | Páginas máximas de AviationStack |
+| Airflow Var | `spark_executor_memory` | `2g` | Memoria driver Spark (`--driver-memory` en `local[4]`) |
+
 ## Dependencias Python (sequía)
 
 Ver [`requirements-drought.txt`](requirements-drought.txt). Sin ellas fallan:

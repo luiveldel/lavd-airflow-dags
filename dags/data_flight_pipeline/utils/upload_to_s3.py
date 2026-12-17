@@ -18,18 +18,23 @@ def upload_to_s3(
     aws_conn_id: str = AwsBaseHook.default_conn_name,
 ) -> Any:
     """
-    Uploads all JSON files from a local directory to an S3 bucket.
+    Uploads all files from a local directory to an S3 bucket, preserving
+    the relative directory structure under remote_prefix.
     """
 
     @task(task_id=task_id)
-    def upload_to_s3(
+    def _upload_to_s3(
         *,
         bucket: str,
         local_path: str,
         remote_prefix: str,
-        aws_conn_id: str = aws_conn_id,
+        conn_id: str,
     ) -> None:
-        s3_hook = S3Hook(aws_conn_id=aws_conn_id, verify=None)
+        if not os.path.isdir(local_path):
+            raise FileNotFoundError(f"Local path does not exist: {local_path}")
+
+        s3_hook = S3Hook(aws_conn_id=conn_id, verify=None)
+        uploaded_count = 0
 
         for root, _, files in os.walk(local_path):
             for filename in files:
@@ -49,10 +54,16 @@ def upload_to_s3(
                     bucket_name=bucket,
                     replace=True,
                 )
+                uploaded_count += 1
 
-    return upload_to_s3(
+        if uploaded_count == 0:
+            raise RuntimeError(f"No files found to upload in {local_path}")
+
+        logger.info(f"Uploaded {uploaded_count} file(s) from {local_path} to s3://{bucket}/{remote_prefix}")
+
+    return _upload_to_s3(
         bucket=bucket,
         local_path=local_path,
         remote_prefix=remote_prefix,
-        aws_conn_id=aws_conn_id,
+        conn_id=aws_conn_id,
     )

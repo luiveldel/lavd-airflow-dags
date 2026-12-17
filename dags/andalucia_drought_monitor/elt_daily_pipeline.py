@@ -47,6 +47,7 @@ def ingest_ria_clima(partition_date: str) -> int:
     schedule="0 7 * * *",
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    max_active_runs=1,
     tags=["embalses", "ria", "rediam", "ifapa"],
     doc_md=__doc__,
 )

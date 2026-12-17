@@ -38,6 +38,7 @@ def ingest_reservoir_catalog() -> int:
     schedule="@monthly",
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    max_active_runs=1,
     tags=["gis", "sigpac", "spatial", "embalses"],
     doc_md=__doc__,
 )
@@ -54,9 +55,10 @@ def dag_() -> None:
     catalog = PythonOperator(
         task_id="ingest_reservoir_catalog",
         python_callable=ingest_reservoir_catalog,
+        execution_timeout=timedelta(minutes=45),
     )
 
-    start >> gis_zones >> catalog >> end
+    start >> [gis_zones, catalog] >> end
 
 
 dag_()
