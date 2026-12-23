@@ -7,12 +7,17 @@ geopandas/pyogrio/GDAL — see requirements-drought.txt.
 
 from __future__ import annotations
 
+import sys
 from datetime import datetime, timedelta
 
 from airflow.decorators import dag
 from airflow.operators.empty import EmptyOperator
 from airflow.operators.python import PythonOperator
 
+SCRIPTS_PATH = "/opt/airflow/scripts"
+
+if SCRIPTS_PATH not in sys.path:
+    sys.path.insert(0, SCRIPTS_PATH)
 
 def ingest_gis_zones() -> int:
     from extract_gis_zones import run

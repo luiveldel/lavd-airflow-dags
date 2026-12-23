@@ -1,0 +1,32 @@
+[project]
+name = "lavd-airflow-dags"
+version = "0.1.0"
+description = "Shared Apache Airflow orchestrator and DAGs for VPS data pipelines"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    # Core Airflow
+    "apache-airflow==2.10.3",
+    "apache-airflow-providers-amazon",
+    "apache-airflow-providers-apache-spark",
+    # Shared / Flights pipeline
+    "pydantic==2.9.2",
+    "pyspark==3.5.3",
+    "requests==2.32.3",
+    "dbt-core==1.8.0",
+    "dbt-postgres==1.8.0",
+    "dbt-spark[pyhive]==1.8.0",
+    "dbt-duckdb==1.8.0",
+    "duckdb>=0.10.0",
+    "typer>=0.12.5",
+    "click==8.1.7",
+    "pandas==2.2.0",
+    "pyarrow==15.0.0",
+    "psycopg2-binary==2.9.11",
+    # Andalucía drought-monitor pipeline
+    "polars>=1.0",
+    "geopandas>=1.0",
+    "pyogrio>=0.9",
+    "geoalchemy2>=0.14",
+    "shapely>=2.0",
+    "pyproj>=3.6",
+]

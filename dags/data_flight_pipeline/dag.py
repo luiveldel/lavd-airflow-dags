@@ -248,14 +248,6 @@ set -euo pipefail
         }
     )
 
-    # Stop Metabase before dbt to release DuckDB lock (analytics.duckdb)
-    stop_metabase = BashOperator(
-        task_id="stop_metabase",
-        execution_timeout=timedelta(minutes=5),
-        bash_command="curl -sSf --max-time 60 --unix-socket /var/run/docker.sock -X POST "
-        '"http://localhost/v1.44/containers/metabase/stop?t=30" && sleep 5',
-    )
-
     dbt_transform = BashOperator(
         task_id="dbt_transform",
         bash_command=f"""\
@@ -277,16 +269,6 @@ dbt test --vars {dbt_vars}
 """,
     )
 
-    # Start Metabase after dbt run + test (runs even if dbt fails,
-    # without unblocking downstream tasks on failure)
-    start_metabase = BashOperator(
-        task_id="start_metabase",
-        execution_timeout=timedelta(minutes=5),
-        bash_command="curl -sSf --max-time 60 --unix-socket /var/run/docker.sock -X POST "
-        '"http://localhost/v1.44/containers/metabase/start"',
-        trigger_rule="all_done",
-    )
-
     (
         start
         >> create_bucket
@@ -299,12 +281,10 @@ dbt test --vars {dbt_vars}
         [verify_raw_flights, verify_raw_openflights]
         >> etl_bronze()
         >> verify_bronze_data
-        >> stop_metabase
         >> dbt_transform
         >> dbt_test
         >> end
     )
-    dbt_test >> start_metabase
 
 
 dag_()

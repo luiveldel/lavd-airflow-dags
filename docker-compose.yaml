@@ -1,0 +1,154 @@
+x-airflow-common:
+  &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: airflow
+  environment:
+    &airflow-common-env
+    PATH: "/opt/airflow/.venv/bin:/home/airflow/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW__WEBSERVER__SECRET_KEY}"
+    AIRFLOW__LOGGING__BASE_LOG_FOLDER: /opt/airflow/logs
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres/${POSTGRES_DB:-airflow}"
+    AIRFLOW__CORE__FERNET_KEY: "${AIRFLOW__CORE__FERNET_KEY:-}"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKEND: 'airflow.api.auth.backend.basic_auth'
+    # Java / Spark config
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    SPARK_HOME: /opt/airflow/.venv/lib/python3.10/site-packages/pyspark
+    AIRFLOW_CONN_SPARK_DEFAULT: "${SPARK_MASTER_URL:-spark://spark-master:7077}"
+    SPARK_MASTER_URL: "${SPARK_MASTER_URL:-spark://spark-master:7077}"
+    # AviationStack API & OpenFlights
+    AVIATIONSTACK_API_KEY: "${AVIATIONSTACK_API_KEY:-}"
+    AVIATIONSTACK_BASE_URL: "${AVIATIONSTACK_BASE_URL:-http://api.aviationstack.com/v1}"
+    AVIATIONSTACK_LIMIT: "${AVIATIONSTACK_LIMIT:-100}"
+    OPENFLIGHTS_BASE_URL: "${OPENFLIGHTS_BASE_URL:-https://raw.githubusercontent.com/jpatokal/openflights/master/data}"
+    # MinIO / S3 Configuration
+    MINIO_ACCESS_KEY: "${MINIO_ACCESS_KEY}"
+    MINIO_SECRET_KEY: "${MINIO_SECRET_KEY}"
+    MINIO_ENDPOINT: "${MINIO_ENDPOINT:-http://minio:9000}"
+    # dbt Configuration (flights)
+    DBT_PROFILES_DIR: /opt/airflow/dbt_transform
+    # Airflow metadata Postgres
+    POSTGRES_HOST: "${POSTGRES_HOST:-postgres}"
+    POSTGRES_USER: "${POSTGRES_USER:-airflow}"
+    POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-airflow}"
+    POSTGRES_DB: "${POSTGRES_DB:-airflow}"
+    POSTGRES_PORT: 5432
+    POSTGRES_SCHEMA: "${POSTGRES_SCHEMA:-public}"
+    # Andalucía drought-monitor DWH (agro-postgres on shared network)
+    POSTGRES_DWH_HOST: "${POSTGRES_DWH_HOST:-agro-postgres}"
+    POSTGRES_DWH_PORT: "${POSTGRES_DWH_PORT:-5432}"
+    POSTGRES_DWH_DB: "${POSTGRES_DWH_DB:-agro_sequia}"
+    POSTGRES_DWH_USER: "${POSTGRES_DWH_USER:-dwh_user}"
+    POSTGRES_DWH_PASSWORD: "${POSTGRES_DWH_PASSWORD:-dwh_password}"
+    POSTGRES_DWH_SCHEMA: "${POSTGRES_DWH_SCHEMA:-marts}"
+    SIAR_API_KEY: "${SIAR_API_KEY:-}"
+    # Python / Spark paths
+    PYTHONPATH: "/opt/airflow:/opt/airflow/dags:/opt/airflow/dags/data_flight_pipeline:/opt/airflow/scripts"
+    PYSPARK_PYTHON: "/opt/airflow/.venv/bin/python3"
+    PYSPARK_DRIVER_PYTHON: "/opt/airflow/.venv/bin/python3"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./config:/opt/airflow/config
+    - airflow-logs:/opt/airflow/logs
+    # Flights pipeline product code & data
+    - ${FLIGHTS_PROJECT_DIR:-../data-flight-pipeline}/include:/opt/airflow/include
+    - ${FLIGHTS_PROJECT_DIR:-../data-flight-pipeline}/spark_jobs:/opt/airflow/spark_jobs
+    - ${FLIGHTS_PROJECT_DIR:-../data-flight-pipeline}/dbt_transform:/opt/airflow/dbt_transform
+    - ${FLIGHTS_PROJECT_DIR:-../data-flight-pipeline}/data:/opt/airflow/data
+    # Drought-monitor product code (scripts + dbt)
+    - ${AGRO_PROJECT_DIR:-../andalucia-drought-monitor}/scripts:/opt/airflow/scripts
+    - ${AGRO_PROJECT_DIR:-../andalucia-drought-monitor}/dbt_project:/opt/airflow/dbt_project
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+  networks:
+    - default
+    - flights_net
+    - agro_net
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-airflow}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-airflow}"
+      POSTGRES_DB: "${POSTGRES_DB:-airflow}"
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-airflow} -d ${POSTGRES_DB:-airflow}"]
+      interval: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - default
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    networks:
+      - default
+      - flights_net
+      - agro_net
+      - web_proxy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 30s
+      retries: 5
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    command: >
+      bash -c "mkdir -p /opt/airflow/data/raw &&
+              chown -R ${AIRFLOW_UID:-50000}:0 /opt/airflow/data &&
+              mkdir -p /opt/airflow/dbt_transform/dbt_packages &&
+              chown -R ${AIRFLOW_UID:-50000}:0 /opt/airflow/dbt_transform &&
+              airflow version &&
+              /opt/airflow/config/setup_connections.sh"
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_UPGRADE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: "${_AIRFLOW_WWW_USER_USERNAME:-admin}"
+      _AIRFLOW_WWW_USER_PASSWORD: "${_AIRFLOW_WWW_USER_PASSWORD:-admin}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+networks:
+  web_proxy:
+    external: true
+  flights_net:
+    name: ${FLIGHTS_NETWORK:-data-flight-pipeline_default}
+    external: true
+  agro_net:
+    name: ${AGRO_NETWORK:-docker_agro-network}
+    external: true
+
+volumes:
+  airflow-logs:
+  postgres-db-volume:
